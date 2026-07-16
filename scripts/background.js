@@ -1,37 +1,19 @@
 const ALARM_NAME = 'water-reminder';
-const BADGE_ALARM_NAME = 'water-reminder-badge';
 const DEFAULT_INTERVAL = 30; // minutes
 const DEFAULT_GOAL = 2000; // ml
 const DEFAULT_NOTIFICATIONS_ENABLED = true;
 const DEFAULT_SOUNDS_ENABLED = true;
 const DEFAULT_KEEP_REMINDING_AFTER_GOAL = true;
-let badgeTickerId;
 // ── Date helpers ──────────────────────────────────────────────────────────────
 function getToday() {
     return new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD
-}
-async function clearHistoricalData() {
-    const allowedKeys = new Set([
-        'intake',
-        'lastReset',
-        'interval',
-        'goal',
-        'notificationsEnabled',
-        'soundsEnabled',
-        'keepRemindingAfterGoal'
-    ]);
-    const allData = await chrome.storage.sync.get(null);
-    const keysToRemove = Object.keys(allData).filter(key => !allowedKeys.has(key));
-    if (keysToRemove.length > 0) {
-        await chrome.storage.sync.remove(keysToRemove);
-    }
 }
 async function checkDailyReset() {
     const today = getToday();
     const { lastReset = '' } = await chrome.storage.sync.get({ lastReset: '' });
     if (lastReset !== today) {
+        // ponytail: store daily reset and clean daily intake
         await chrome.storage.sync.set({ intake: 0, lastReset: today });
-        await clearHistoricalData();
     }
 }
 // ── Alarm management ──────────────────────────────────────────────────────────
@@ -40,20 +22,7 @@ function formatGoalCompletionBadgeText(intake, goal) {
     const pct = Math.max(0, Math.round((intake / safeGoal) * 100));
     return `${Math.min(pct, 999)}%`;
 }
-function stopBadgeTicker() {
-    if (badgeTickerId !== undefined) {
-        clearInterval(badgeTickerId);
-        badgeTickerId = undefined;
-    }
-}
 async function updateReminderBadge() {
-    const reminderAlarm = await chrome.alarms.get(ALARM_NAME);
-    if (!reminderAlarm) {
-        stopBadgeTicker();
-        await chrome.action.setBadgeText({ text: '' });
-        await chrome.action.setTitle({ title: 'Water Today' });
-        return;
-    }
     const { intake = 0 } = await chrome.storage.sync.get({ intake: 0 });
     const { goal = DEFAULT_GOAL } = await chrome.storage.sync.get({ goal: DEFAULT_GOAL });
     const badgeText = formatGoalCompletionBadgeText(intake, goal);
@@ -63,20 +32,17 @@ async function updateReminderBadge() {
         title: `Water Today - ${badgeText} of daily goal completed`,
     });
 }
-async function startBadgeTicker() {
-    stopBadgeTicker();
-    await updateReminderBadge();
-    badgeTickerId = globalThis.setInterval(() => {
-        void updateReminderBadge();
-    }, 1000);
-}
 async function scheduleAlarm(intervalMinutes) {
     await chrome.alarms.clear(ALARM_NAME);
-    await chrome.alarms.clear(BADGE_ALARM_NAME);
     chrome.alarms.create(ALARM_NAME, { periodInMinutes: intervalMinutes });
-    chrome.alarms.create(BADGE_ALARM_NAME, { periodInMinutes: 1 });
-    await startBadgeTicker();
+    await updateReminderBadge();
 }
+// ponytail: update badge when storage changes to avoid wasteful polling interval ticker
+chrome.storage.onChanged.addListener((changes) => {
+    if ('intake' in changes || 'goal' in changes) {
+        void updateReminderBadge();
+    }
+});
 // ── Offscreen document (for audio playback in the service worker) ─────────────
 async function ensureOffscreenDocument() {
     const contexts = await chrome.runtime.getContexts({});
@@ -121,20 +87,13 @@ chrome.runtime.onStartup.addListener(async () => {
             interval: DEFAULT_INTERVAL,
         });
         await scheduleAlarm(interval);
-        return;
     }
-    const badgeAlarm = await chrome.alarms.get(BADGE_ALARM_NAME);
-    if (!badgeAlarm) {
-        chrome.alarms.create(BADGE_ALARM_NAME, { periodInMinutes: 1 });
+    else {
+        await updateReminderBadge();
     }
-    await startBadgeTicker();
 });
 // ── Alarm handler ─────────────────────────────────────────────────────────────
 chrome.alarms.onAlarm.addListener(async (alarm) => {
-    if (alarm.name === BADGE_ALARM_NAME) {
-        await startBadgeTicker();
-        return;
-    }
     if (alarm.name !== ALARM_NAME)
         return;
     await checkDailyReset();
